@@ -730,3 +730,33 @@ func TestCapital_PositionIDAndFractionalSizes(t *testing.T) {
 		t.Errorf("a whole size: %d %v", u, q)
 	}
 }
+
+// A confirmation that fails at first is asked again, so a limit order comes back with the id Capital.com lists it by,
+// not the temporary deal reference (2026-11-17: "limit:o_c1b…", never found again).
+func TestCapitalAdapter_PlaceLimitOrder_ConfirmAskedAgain(t *testing.T) {
+	var confirms atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/workingorders" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"dealReference":"o_ref","status":"SUCCESS"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/confirms/"):
+			if confirms.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"errorCode":"error.not-found.dealReference"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"dealStatus":"ACCEPTED","dealId":"00000000-73f8-3b41"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	a := newTestAdapter(srv.URL)
+	receipt, err := a.placeLimitOrder(context.Background(), broker.TradeRequest{Symbol: "GBP/CHF", Units: 1000, EntryPrice: 1.10538, StopLoss: 1.1043, TakeProfit: 1.11})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.BrokerTradeID != "limit:00000000-73f8-3b41" || confirms.Load() != 2 {
+		t.Fatalf("got %q after %d confirms", receipt.BrokerTradeID, confirms.Load())
+	}
+}

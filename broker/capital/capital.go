@@ -255,7 +255,7 @@ func (a *Adapter) placeMarketOrder(ctx context.Context, req broker.TradeRequest)
 	}
 
 	// Confirm the deal to get the filled price and dealId.
-	confirm, err := a.confirm(ctx, result.DealReference)
+	confirm, err := a.confirmSoon(ctx, result.DealReference)
 	if err != nil {
 		return broker.TradeReceipt{
 			BrokerTradeID: "pending:" + result.DealReference,
@@ -335,6 +335,32 @@ func sized(size float64, sell bool) (int, float64) {
 		units = -units
 	}
 	return units, qty
+}
+
+// confirmSoon is confirm tried up to three times, a moment apart: a confirmation that fails to arrive leaves only the
+// temporary deal reference, which the order is never listed by, so the order (and its fill and trade) can't be found
+// by what placing it said (2026-11-17: a GBP/CHF limit order came back as "limit:o_c1b…" and was never found again).
+func (a *Adapter) confirmSoon(ctx context.Context, dealReference string) (capitalConfirm, error) {
+	var c capitalConfirm
+	var err error
+	for try := 0; try < 3; try++ {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return c, ctx.Err()
+			case <-time.After(time.Duration(try) * 400 * time.Millisecond):
+			}
+		}
+		if c, err = a.confirm(ctx, dealReference); err == nil && (c.DealID != "" || len(c.AffectedDeals) > 0) {
+			return c, nil
+		}
+		if err == nil {
+			if _, refused := c.rejected(); refused {
+				return c, nil
+			}
+		}
+	}
+	return c, err
 }
 
 // confirm reads Capital.com's confirmation of a deal. A refusal is logged with the whole answer: its reason isn't
@@ -454,7 +480,7 @@ func (a *Adapter) placeLimitOrder(ctx context.Context, req broker.TradeRequest) 
 	// temporary dealReference which does not match the dealId returned by
 	// OpenOrders(), making source-lookup impossible.
 	dealID := result.DealReference // fallback if confirm call fails
-	if confirm, err := a.confirm(ctx, result.DealReference); err == nil {
+	if confirm, err := a.confirmSoon(ctx, result.DealReference); err == nil {
 		if why, rejected := confirm.rejected(); rejected {
 			return broker.TradeReceipt{}, rejectedDeal("capital limit order confirm rejected: %s", why)
 		}
@@ -676,7 +702,7 @@ func (a *Adapter) CancelOrder(ctx context.Context, brokerOrderID string) error {
 	if result.DealReference == "" {
 		return nil // nothing to confirm with: the delete itself was accepted
 	}
-	confirm, err := a.confirm(ctx, result.DealReference)
+	confirm, err := a.confirmSoon(ctx, result.DealReference)
 	if err != nil {
 		return fmt.Errorf("capital cancel %s: couldn't confirm it: %w", brokerOrderID, err)
 	}
